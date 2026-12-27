@@ -451,7 +451,13 @@ class _RawInfraredCommand(InfraredCommand):
 
     def __init__(self, timings: list[int], modulation: int = DEFAULT_IR_FREQUENCY_HZ):
         super().__init__(modulation=modulation, repeat_count=0)
-        self._timings = timings
+        # Strip trailing space(s) (e.g. Broadlink 0x00 0x0d 0x05 EOF marker
+        # decoded as ~-101502 us) to match HA infrared_protocols' convention
+        # of ending on the final mark.
+        trimmed = list(timings)
+        while trimmed and trimmed[-1] < 0:
+            trimmed.pop()
+        self._timings = trimmed
 
     def get_raw_timings(self) -> list[int]:
         return self._timings
