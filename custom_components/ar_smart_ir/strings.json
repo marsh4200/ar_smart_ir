@@ -2,84 +2,128 @@
   "config": {
     "step": {
       "user": {
-        "title": "SmartIR",
-        "description": "Choose the SmartIR device type to set up.",
+        "title": "What do you want to control?",
+        "description": "AR Smart IR turns an infrared remote into a Home Assistant device. You'll need an IR blaster already set up in Home Assistant (Broadlink, ESPHome, a native infrared emitter, or a Zigbee blaster via MQTT).",
+        "menu_options": {
+          "type_climate": "Air conditioner — {climate_count} codesets",
+          "type_media_player": "TV, amp or projector — {media_player_count} codesets",
+          "type_fan": "Fan — {fan_count} codesets",
+          "type_light": "Light — {light_count} codesets"
+        }
+      },
+      "blaster": {
+        "title": "Which blaster will send the IR?",
+        "description": "Pick a blaster you already have in Home Assistant and the controller type is detected for you.",
+        "menu_options": {
+          "blaster_entity": "Choose a blaster from Home Assistant",
+          "blaster_other": "My blaster isn't listed (MQTT, ESPHome, LOOKin, Tuya, UFO-R11)"
+        }
+      },
+      "blaster_entity": {
+        "title": "Choose your blaster",
+        "description": "Any `remote.*` or `infrared.*` entity. Broadlink, LinkNLink, Xiaomi and Tuya remotes are recognised automatically.",
         "data": {
-          "platform": "Device type"
+          "blaster": "IR blaster"
+        }
+      },
+      "remote_type": {
+        "title": "What kind of blaster is this?",
+        "description": "`{entity}` comes from an integration AR Smart IR doesn't recognise. Choose how it should be driven.",
+        "data": {
+          "controller": "Controller"
+        }
+      },
+      "blaster_other": {
+        "title": "How does your blaster receive commands?",
+        "menu_options": {
+          "other_mqtt": "MQTT topic",
+          "other_esphome": "ESPHome action",
+          "other_lookin": "LOOKin Remote2 (IP address)",
+          "other_ufor11": "UFO-R11 / Moes ZS06 via Zigbee2MQTT",
+          "other_tuya": "Tuya (cloud or LocalTuya JSON)"
         }
       },
       "method": {
-        "title": "Setup method",
-        "description": "Choose whether to browse the included SmartIR codes or enter a code manually.",
+        "title": "{controller} details",
+        "description": "{hint}\n\nExample: `{example}`",
         "data": {
-          "setup_method": "Setup method"
+          "controller_data": "Topic, action, address or JSON"
         }
       },
-      "manufacturer": {
-        "title": "Manufacturer",
-        "description": "Choose the brand for your SmartIR device.",
+      "brand": {
+        "title": "Find your {noun}",
+        "description": "Search {count} codesets by brand. Type to filter the list.",
         "data": {
-          "manufacturer": "Manufacturer"
+          "manufacturer": "Brand"
         }
       },
       "model": {
-        "title": "Model / code",
-        "description": "Choose the SmartIR code that matches your device.",
+        "title": "{brand} models",
+        "description": "{count} codesets for {brand}. Not sure which one? Pick the closest match. You'll test it next and can step through the others.",
         "data": {
-          "device_code": "Model / code",
-          "go_back": "Go back to manufacturer selection"
+          "device_code": "Model / codeset"
         }
       },
-      "manual": {
-        "title": "Manual code",
-        "description": "Enter the SmartIR device code manually.",
-        "data": {
-          "device_code": "Device code"
+      "test": {
+        "title": "Let's make sure it works",
+        "description": "Point the blaster at your {noun}, then send a test command. Nothing is saved yet.\n\n**{brand}** · {model}\nCodeset {code} ({position}) · via `{via}`\nTest command: **{command}**{compat}{status}",
+        "menu_options": {
+          "send_test": "Send “{command}”",
+          "change_command": "Use a different test command",
+          "skip_test": "Skip the test"
         }
       },
-      "details": {
-        "title": "Entity details",
-        "description": "Selected code: {code}\nSupported controller: {controller}\nEncoding: {encoding}",
+      "test_result": {
+        "title": "Did your {noun} react?",
+        "description": "Sent **{command}** from codeset {code} ({position}) via `{via}`. A beep, a light, or the unit switching counts.\n\n{outcome}",
+        "menu_options": {
+          "test_worked": "Yes, it reacted",
+          "test_next": "Nothing happened: try the next codeset ({next_position})",
+          "test_retry": "Send again or use a different command",
+          "test_pick_model": "Choose another model"
+        }
+      },
+      "change_command": {
+        "title": "Choose a test command",
+        "description": "Choose a command whose effect you can easily see or hear.",
+        "data": {
+          "test_command": "Test command"
+        }
+      },
+      "finish": {
+        "title": "Finishing touches",
+        "description": "{verified}\n\nEverything below the name is optional and can be changed later.",
         "data": {
           "name": "Name",
-          "controller_data": "MQTT topic / service name",
-          "controller_entity": "Remote entity (remote.*)",
-          "infrared_entity": "Infrared emitter",
-          "delay": "Delay between commands",
-          "power_sensor": "Power sensor",
-          "temperature_sensor": "Temperature sensor",
-          "humidity_sensor": "Humidity sensor",
-          "power_sensor_restore_state": "Restore HVAC state from power sensor",
-          "passive_mode": "Passive mode",
-          "device_class": "Media player class",
-          "source_names": "Optional source remap JSON / text",
-          "temperature_unit": "Codeset temperature unit (advanced)"
+          "temperature_sensor": "Room temperature sensor",
+          "humidity_sensor": "Humidity sensor"
         },
-        "data_description": {
-          "passive_mode": "Only transmit IR when you change a setting. Unchanged states are never re-sent, so the AC unit's own thermostat manages the temperature.",
-          "power_sensor_restore_state": "When the power sensor turns on, restore the last HVAC mode instead of defaulting to cool.",
-          "temperature_unit": "Advanced. Declares the unit the codeset's own temperature keys are written in — it does NOT change how temperatures are displayed. For that, use Home Assistant's unit system or the entity's unit override. Leave on Auto unless a codeset is genuinely mislabelled; an override the codeset's range contradicts is ignored."
-        }
-      },
-      "name": {
-        "title": "Entity details",
-        "description": "Finish setting up your SmartIR device.\n\nFor MQTT and UFO-R11 (Moes/Tuya ZS06) IR blasters via Zigbee2MQTT, enter the `/set` topic such as `zigbee2mqtt/ufo_r11/set`. For Tuya blasters, enter a `remote.*` entity id, or a JSON config with mode `cloud` (needs `remote_id`) or mode `localtuya` (needs `entity_id` and `dp`). For Infrared, choose an existing Home Assistant `infrared.*` emitter entity.\n\nTest status: {status}",
-        "data": {
-          "name": "Name",
-          "controller_data": "MQTT topic / service name",
-          "controller_entity": "Remote entity (remote.*)",
-          "infrared_entity": "Infrared emitter",
-          "delay": "Delay between commands",
-          "temperature_sensor": "Temperature sensor",
-          "humidity_sensor": "Humidity sensor",
-          "go_back": "Go back to controller selection",
-          "test_command": "Test command",
-          "test_device": "Send test command instead of saving"
+        "sections": {
+          "advanced": {
+            "name": "Advanced",
+            "data": {
+              "delay": "Delay between commands",
+              "power_sensor": "Power sensor",
+              "power_sensor_restore_state": "Restore HVAC state from power sensor",
+              "passive_mode": "Passive mode",
+              "temperature_unit": "Codeset temperature unit",
+              "device_class": "Media player class",
+              "source_names": "Source remap (JSON or text)"
+            },
+            "data_description": {
+              "power_sensor": "An entity that shows whether the device is actually on, such as a smart plug.",
+              "power_sensor_restore_state": "When the power sensor turns on, restore the last HVAC mode instead of defaulting to cool.",
+              "passive_mode": "Only send IR when you change a setting. Unchanged states are never re-sent, so the AC's own thermostat keeps the temperature.",
+              "temperature_unit": "The unit the codeset's own temperature keys are written in. It does not change how temperatures are displayed. Leave on Auto unless a codeset is mislabelled."
+            }
+          }
         }
       }
     },
     "error": {
-      "test_failed": "The test command could not be sent. Check the controller selection and controller data.",
+      "blaster_required": "Choose a blaster.",
+      "method_required": "This field is required.",
+      "test_failed": "The test command could not be sent. Check the blaster and its settings.",
       "controller_target_conflict": "Enter a remote entity OR an MQTT topic / service name — not both.",
       "required": "Choose a remote entity or enter an MQTT topic / service name."
     }

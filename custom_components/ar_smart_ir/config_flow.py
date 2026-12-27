@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 import uuid
 
@@ -8,6 +9,10 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_NAME
+from homeassistant.data_entry_flow import section
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 
 from .const import (
@@ -53,6 +58,7 @@ from .helpers import (
     infer_title,
     get_manufacturers,
     get_models_for_manufacturer,
+    load_catalog,
     parse_command_overrides,
     remove_command_override_at_path,
     set_command_override_at_path,
@@ -277,40 +283,109 @@ def _source_names_default(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True)
 
 
-def _build_compatibility_message(
-    selected_controller: str,
-    device_controller: str,
-    command_encoding: str,
-) -> str:
-    # Broadlink and LinkNLink share the exact same base64 wire format, so a
-    # code authored for one needs no adaptation for the other.
-    broadlink_family = {"Broadlink", "LinkNLink"}
-    if selected_controller in broadlink_family and device_controller in broadlink_family:
-        return "No test sent yet."
+# ── Setup flow ───────────────────────────────────────────────────────────────
+#
+#   user (menu: device type)
+#     → blaster (menu: pick an HA blaster / other method)
+#         → blaster_entity (remote.* / infrared.*; controller is detected)
+#             → remote_type   (only when the remote's integration is unknown)
+#         → blaster_other (menu: MQTT / ESPHome / LOOKin / UFO-R11 / Tuya)
+#             → method       (one text field, help text for that method)
+#     → brand (searchable, with codeset counts)
+#     → model (codesets for the brand; "Choose a different brand" goes back)
+#     → test (menu: send / change command / skip)
+#         → send_test → test_result (menu: worked / try next codeset /
+#                                     send again / choose another model)
+#     → finish (name pre-filled from the blaster's area; Advanced section)
 
-    if selected_controller == "Infrared":
-        return (
-            "This code will be converted to native Home Assistant infrared raw "
-            "timings. Test a command before saving."
-        )
+CONF_BLASTER = "blaster"
+CONF_ADVANCED = "advanced"
+BACK_TO_BRAND = "__back__"
 
-    if (
-        selected_controller in RAW_BASED_CONTROLLERS
-        and device_controller in broadlink_family
-        and command_encoding in {"Base64", "Hex", "Pronto"}
-    ):
-        return (
-            "This code was authored for Broadlink and will be converted to raw "
-            f"format for {selected_controller}. Test a command before saving."
-        )
+BROADLINK_FAMILY = {"Broadlink", "LinkNLink"}
 
-    if selected_controller != device_controller:
-        return (
-            f"This code was authored for {device_controller} and will be adapted "
-            f"for {selected_controller}. Test a command before saving."
-        )
+# Integration that owns a remote.* entity → AR Smart IR controller.
+REMOTE_PLATFORM_CONTROLLERS = {
+    "broadlink": "Broadlink",
+    "linknlink": "LinkNLink",
+    "xiaomi_miio": "Xiaomi",
+    "tuya": "Tuya",
+    "localtuya": "Tuya",
+}
 
-    return "No test sent yet."
+OTHER_METHODS = {
+    "other_mqtt": "MQTT",
+    "other_esphome": "ESPHome",
+    "other_lookin": "LOOKin",
+    "other_ufor11": "UFOR11",
+    "other_tuya": "Tuya",
+}
+
+METHOD_HELP = {
+    "MQTT": (
+        "MQTT topic",
+        "zigbee2mqtt/ir_blaster/set",
+        "The `/set` topic your blaster listens on. Codes are converted to raw "
+        "timings automatically.",
+    ),
+    "ESPHome": (
+        "ESPHome action",
+        "livingroom_ir_send_raw_ir_command",
+        "The action exactly as shown in Developer tools → Actions, including the "
+        "node prefix. Make sure `transmit_raw` sets `carrier_frequency: 38kHz`.",
+    ),
+    "LOOKin": (
+        "LOOKin IP address",
+        "192.168.1.42",
+        "The local IP address of your LOOKin Remote2.",
+    ),
+    "UFOR11": (
+        "Zigbee2MQTT topic",
+        "zigbee2mqtt/ufo_r11/set",
+        "For Moes / Tuya ZS06 (UFO-R11) blasters paired with Zigbee2MQTT.",
+    ),
+    "Tuya": (
+        "Tuya config (JSON)",
+        '{"mode": "localtuya", "entity_id": "...", "dp": 201}',
+        "Mode `cloud` needs `remote_id`; mode `localtuya` needs `entity_id` and "
+        "`dp`. A Tuya `remote.*` entity can be picked on the previous screen instead.",
+    ),
+}
+
+PLATFORM_NOUNS = {
+    "climate": "air conditioner",
+    "media_player": "TV",
+    "fan": "fan",
+    "light": "light",
+}
+
+MEDIA_DEVICE_CLASSES = ["tv", "receiver", "speaker"]
+
+
+def _is_native(codeset_controller: str | None, controller: str) -> bool:
+    if codeset_controller == controller:
+        return True
+    return codeset_controller in BROADLINK_FAMILY and controller in BROADLINK_FAMILY
+
+
+def _pretty_command(key: str) -> str:
+    leaf = key.split(" / ")[-1]
+    normalized = leaf.casefold().replace(" ", "").replace("_", "")
+    for preferred, label in TEST_COMMAND_PRIORITIES:
+        if normalized == preferred.casefold().replace("_", ""):
+            prefix = " / ".join(key.split(" / ")[:-1])
+            return f"{prefix} / {label}" if prefix else label
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", key.replace("_", " "))
+    return spaced[:1].upper() + spaced[1:]
+
+
+def _compat_note(codeset_controller: str | None, controller: str) -> str:
+    if _is_native(codeset_controller, controller):
+        return ""
+    return (
+        f"\n\nThese codes were written for {codeset_controller} and are converted "
+        f"for {controller} on the fly — this test checks that the conversion works."
+    )
 
 
 class ARSmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -318,387 +393,545 @@ class ARSmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}
+        self._pending_remote: str = ""
+        self._blaster_area: str | None = None
+        self._test_command: str | None = None
         self._test_status: str = ""
-        self._pending_name_input: dict[str, Any] = {}
+        self._tested_command: str | None = None
 
-    async def _get_test_command_options(self) -> list[selector.SelectOptionDict]:
-        device_data = await async_load_device_data(
-            self._data[CONF_DEVICE_CODE],
-            self._data[CONF_PLATFORM],
+    # ── helpers ──────────────────────────────────────────────────────────────
+
+    async def _catalog(self) -> list[dict[str, Any]]:
+        return await self.hass.async_add_executor_job(
+            load_catalog, self._data[CONF_PLATFORM]
         )
-        command_paths = flatten_command_paths(device_data.get("commands", {}))
 
+    async def _brand_codesets(self) -> list[dict[str, Any]]:
+        brand = self._data.get("manufacturer")
+        return [item for item in await self._catalog() if item["manufacturer"] == brand]
+
+    async def _device_data(self) -> dict[str, Any]:
+        return await async_load_device_data(
+            self._data[CONF_DEVICE_CODE], self._data[CONF_PLATFORM]
+        )
+
+    def _set_target(self, controller: str, target: str) -> None:
+        self._data[CONF_CONTROLLER] = controller
+        self._data[CONF_CONTROLLER_DATA] = target
+        if controller == "Infrared":
+            self._data[CONF_INFRARED_ENTITY] = target
+        else:
+            self._data.pop(CONF_INFRARED_ENTITY, None)
+
+    def _remote_controller(self, entity_id: str) -> str | None:
+        entry = er.async_get(self.hass).async_get(entity_id)
+        if entry is None:
+            return None
+        return REMOTE_PLATFORM_CONTROLLERS.get(entry.platform)
+
+    def _area_name(self, entity_id: str) -> str | None:
+        entry = er.async_get(self.hass).async_get(entity_id)
+        if entry is None:
+            return None
+        area_id = entry.area_id
+        if area_id is None and entry.device_id:
+            device = dr.async_get(self.hass).async_get(entry.device_id)
+            area_id = device.area_id if device else None
+        if area_id is None:
+            return None
+        area = ar.async_get(self.hass).async_get_area(area_id)
+        return area.name if area else None
+
+    def _has_blaster_entities(self) -> bool:
+        return bool(
+            self.hass.states.async_entity_ids("remote")
+            or self.hass.states.async_entity_ids("infrared")
+        )
+
+    async def _test_command_keys(self) -> list[str]:
+        device_data = await self._device_data()
         return [
-            selector.SelectOptionDict(
-                value=command_path_to_key(path),
-                label=self._label_for_test_path(path),
-            )
-            for path in command_paths
+            command_path_to_key(path)
+            for path in flatten_command_paths(device_data.get("commands", {}))
         ]
 
-    async def _get_default_test_command(self) -> str:
-        options = await self._get_test_command_options()
-        if not options:
-            return ""
-
-        by_value = {option["value"]: option for option in options}
+    async def _current_test_command(self) -> str:
+        keys = await self._test_command_keys()
+        if self._test_command in keys:
+            return self._test_command
         normalized = {
-            value.casefold().replace(" ", "").replace("_", ""): value
-            for value in by_value
+            key.casefold().replace(" ", "").replace("_", ""): key for key in keys
         }
-
         for preferred, _label in TEST_COMMAND_PRIORITIES:
             match = normalized.get(preferred.casefold().replace("_", ""))
             if match:
                 return match
+        return keys[0] if keys else ""
 
-        return options[0]["value"]
-
-    def _label_for_test_path(self, path: tuple[str, ...]) -> str:
-        key = command_path_to_key(path)
-        leaf = path[-1].casefold().replace("_", "")
-
-        for preferred, label in TEST_COMMAND_PRIORITIES:
-            if leaf == preferred.casefold().replace("_", ""):
-                return f"{label} ({key})"
-
-        return key
-
-    async def _async_test_selected_command(self, data: dict[str, Any]) -> str:
-        device_data = await async_load_device_data(
-            data[CONF_DEVICE_CODE],
-            data[CONF_PLATFORM],
-        )
-        commands = device_data.get("commands", {})
-
-        selected_key = data.get(CONF_TEST_COMMAND) or await self._get_default_test_command()
-        if not selected_key:
-            raise ValueError("No testable commands were found for this code.")
-
-        command_path = tuple(selected_key.split(" / "))
-        command = get_command_value_at_path(commands, command_path)
-        if command is None:
-            raise ValueError("The selected test command could not be found in this code.")
-
-        controller = get_controller(
-            self.hass,
-            data[CONF_CONTROLLER],
-            device_data["commandsEncoding"],
-            data[CONF_CONTROLLER_DATA],
-            float(data.get(CONF_DELAY, DEFAULT_DELAY)),
-        )
-        await controller.send(command)
-
-        return selected_key
-
-    async def _async_show_name_form(
-        self,
-        user_input: dict[str, Any] | None = None,
-        errors: dict[str, str] | None = None,
-    ):
-        platform = self._data[CONF_PLATFORM]
-        code = self._data[CONF_DEVICE_CODE]
+    async def _test_placeholders(self) -> dict[str, str]:
+        codesets = await self._brand_codesets()
+        codes = [int(item["code"]) for item in codesets]
+        code = int(self._data[CONF_DEVICE_CODE])
+        index = codes.index(code) if code in codes else -1
+        current = codesets[index] if index >= 0 else None
+        command = await self._current_test_command()
         controller = self._data[CONF_CONTROLLER]
-        device_data = await async_load_device_data(code, platform)
-
-        default_name = infer_title(
-            {
-                "platform": platform,
-                "device_code": code,
-            }
-        )
-        test_options = await self._get_test_command_options()
-        default_test_command = await self._get_default_test_command()
-
-        current_values = {**self._pending_name_input}
-        if user_input is not None:
-            current_values.update(user_input)
-
-        data_schema: dict[Any, Any] = {
-            vol.Required(
-                CONF_NAME,
-                default=current_values.get(CONF_NAME, default_name),
-            ): str,
+        return {
+            "noun": PLATFORM_NOUNS[self._data[CONF_PLATFORM]],
+            "brand": self._data.get("manufacturer", ""),
+            "model": ", ".join(current["models"][:3]) if current else "",
+            "code": str(code),
+            "position": f"{index + 1} of {len(codes)}" if index >= 0 else "",
+            "next_position": f"{index + 2} of {len(codes)}" if index >= 0 else "",
+            "command": _pretty_command(command) if command else "—",
+            "via": self._data.get(CONF_CONTROLLER_DATA, ""),
+            "compat": _compat_note(
+                current["supported_controller"] if current else None, controller
+            ),
+            "status": self._test_status,
         }
 
-        if controller == "Infrared":
-            infrared_default = (
-                current_values.get(CONF_INFRARED_ENTITY)
-                or current_values.get(CONF_CONTROLLER_DATA)
-            )
-            data_schema[
-                _optional_entity_key(CONF_INFRARED_ENTITY, infrared_default)
-            ] = _infrared_entity_selector()
-        else:
-            _add_controller_target_fields(data_schema, controller, current_values)
+    async def _next_code(self) -> int | None:
+        codes = [int(item["code"]) for item in await self._brand_codesets()]
+        code = int(self._data[CONF_DEVICE_CODE])
+        if code in codes and codes.index(code) + 1 < len(codes):
+            return codes[codes.index(code) + 1]
+        return None
 
-        if platform == "climate":
-            data_schema[
-                _optional_entity_field(CONF_TEMPERATURE_SENSOR, current_values)
-            ] = _temperature_sensor_selector()
-            data_schema[
-                _optional_entity_field(CONF_HUMIDITY_SENSOR, current_values)
-            ] = _humidity_sensor_selector()
-            data_schema[
-                _optional_entity_field(CONF_POWER_SENSOR, current_values)
-            ] = _entity_selector()
-            data_schema[
-                vol.Optional(
-                    CONF_POWER_SENSOR_RESTORE_STATE,
-                    default=current_values.get(CONF_POWER_SENSOR_RESTORE_STATE, False),
-                )
-            ] = bool
-            data_schema[
-                vol.Optional(
-                    CONF_PASSIVE_MODE,
-                    default=current_values.get(CONF_PASSIVE_MODE, False),
-                )
-            ] = bool
-            data_schema[
-                vol.Optional(
-                    CONF_TEMPERATURE_UNIT,
-                    default=current_values.get(
-                        CONF_TEMPERATURE_UNIT, TEMPERATURE_UNIT_AUTO
-                    ),
-                )
-            ] = _temperature_unit_selector()
-
-        if platform in {"fan", "light", "media_player"}:
-            data_schema[
-                _optional_entity_field(CONF_POWER_SENSOR, current_values)
-            ] = _entity_selector()
-
-        if platform == "media_player":
-            data_schema[
-                vol.Optional(
-                    CONF_DEVICE_CLASS,
-                    default=current_values.get(CONF_DEVICE_CLASS, DEFAULT_DEVICE_CLASS),
-                )
-            ] = str
-            data_schema[
-                vol.Optional(
-                    CONF_SOURCE_NAMES,
-                    default=_source_names_default(current_values.get(CONF_SOURCE_NAMES)),
-                )
-            ] = selector.TextSelector(
-                selector.TextSelectorConfig(
-                    multiline=True,
-                )
-            )
-
-        data_schema[
-            vol.Optional(
-                CONF_DELAY,
-                default=current_values.get(CONF_DELAY, DEFAULT_DELAY),
-            )
-        ] = vol.Coerce(float)
-
-        if test_options:
-            data_schema[
-                vol.Optional(
-                    CONF_TEST_COMMAND,
-                    default=current_values.get(CONF_TEST_COMMAND, default_test_command),
-                )
-            ] = selector.SelectSelector(
-                selector.SelectSelectorConfig(
-                    options=test_options,
-                    mode=selector.SelectSelectorMode.DROPDOWN,
-                )
-            )
-            data_schema[
-                vol.Optional(
-                    CONF_TEST_DEVICE,
-                    default=False,
-                )
-            ] = bool
-
-        data_schema[vol.Optional(CONF_GO_BACK, default=False)] = bool
-
-        return self.async_show_form(
-            step_id="name",
-            data_schema=vol.Schema(data_schema),
-            errors=errors or {},
-            description_placeholders={
-                "status": self._test_status
-                or _build_compatibility_message(
-                    controller,
-                    device_data["supportedController"],
-                    device_data["commandsEncoding"],
-                ),
-            },
-        )
+    # ── step 1: device type ──────────────────────────────────────────────────
 
     async def async_step_user(self, user_input=None):
-        if user_input is not None:
-            self._data[CONF_PLATFORM] = user_input[CONF_PLATFORM]
-            return await self.async_step_manufacturer()
-
-        return self.async_show_form(
+        counts = {}
+        for platform in PLATFORMS:
+            counts[f"{platform}_count"] = str(
+                len(await self.hass.async_add_executor_job(load_catalog, platform))
+            )
+        return self.async_show_menu(
             step_id="user",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_PLATFORM): selector.SelectSelector(
-                        selector.SelectSelectorConfig(
-                            options=[
-                                selector.SelectOptionDict(
-                                    value=p,
-                                    label=PLATFORM_TITLES[p],
-                                )
-                                for p in PLATFORMS
-                            ],
-                            mode=selector.SelectSelectorMode.DROPDOWN,
-                        )
-                    ),
-                }
-            ),
+            menu_options=[
+                "type_climate",
+                "type_media_player",
+                "type_fan",
+                "type_light",
+            ],
+            description_placeholders=counts,
         )
 
-    async def async_step_manufacturer(self, user_input=None):
-        platform = self._data[CONF_PLATFORM]
-        manufacturers = get_manufacturers(platform)
+    async def _start_platform(self, platform: str):
+        self._data = {CONF_PLATFORM: platform}
+        return await self.async_step_blaster()
 
+    async def async_step_type_climate(self, user_input=None):
+        return await self._start_platform("climate")
+
+    async def async_step_type_media_player(self, user_input=None):
+        return await self._start_platform("media_player")
+
+    async def async_step_type_fan(self, user_input=None):
+        return await self._start_platform("fan")
+
+    async def async_step_type_light(self, user_input=None):
+        return await self._start_platform("light")
+
+    # ── step 2: blaster ──────────────────────────────────────────────────────
+
+    async def async_step_blaster(self, user_input=None):
+        if not self._has_blaster_entities():
+            return await self.async_step_blaster_other()
+        return self.async_show_menu(
+            step_id="blaster",
+            menu_options=["blaster_entity", "blaster_other"],
+        )
+
+    async def async_step_blaster_entity(self, user_input=None):
+        errors: dict[str, str] = {}
         if user_input is not None:
-            self._data["manufacturer"] = user_input["manufacturer"]
-            return await self.async_step_model()
+            entity_id = (user_input.get(CONF_BLASTER) or "").strip()
+            if not entity_id:
+                errors[CONF_BLASTER] = "blaster_required"
+            else:
+                self._blaster_area = self._area_name(entity_id)
+                if entity_id.startswith("infrared."):
+                    self._set_target("Infrared", entity_id)
+                    return await self.async_step_brand()
+                controller = self._remote_controller(entity_id)
+                if controller is None:
+                    self._pending_remote = entity_id
+                    return await self.async_step_remote_type()
+                self._set_target(controller, entity_id)
+                return await self.async_step_brand()
 
+        current = self._data.get(CONF_CONTROLLER_DATA, "")
+        if not (current.startswith("remote.") or current.startswith("infrared.")):
+            current = ""
         return self.async_show_form(
-            step_id="manufacturer",
+            step_id="blaster_entity",
             data_schema=vol.Schema(
                 {
-                    vol.Required("manufacturer"): selector.SelectSelector(
-                        selector.SelectSelectorConfig(
-                            options=manufacturers,
-                            mode=selector.SelectSelectorMode.DROPDOWN,
+                    _optional_entity_key(CONF_BLASTER, current): selector.EntitySelector(
+                        selector.EntitySelectorConfig(
+                            filter=[{"domain": "remote"}, {"domain": "infrared"}],
+                            multiple=False,
                         )
                     )
                 }
             ),
+            errors=errors,
         )
 
-    async def async_step_model(self, user_input=None):
-        platform = self._data[CONF_PLATFORM]
-        manufacturer = self._data["manufacturer"]
-
-        models = get_models_for_manufacturer(platform, manufacturer)
-
+    async def async_step_remote_type(self, user_input=None):
         if user_input is not None:
-            if user_input.get(CONF_GO_BACK):
-                return await self.async_step_manufacturer()
-            self._data[CONF_DEVICE_CODE] = int(user_input[CONF_DEVICE_CODE])
-            return await self.async_step_controller()
-
-        options = [
-            selector.SelectOptionDict(
-                value=item["code"],
-                label=item["label"],
-            )
-            for item in models
-        ]
-
+            self._set_target(user_input[CONF_CONTROLLER], self._pending_remote)
+            return await self.async_step_brand()
         return self.async_show_form(
-            step_id="model",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_DEVICE_CODE): selector.SelectSelector(
-                        selector.SelectSelectorConfig(
-                            options=options,
-                            mode=selector.SelectSelectorMode.DROPDOWN,
-                        )
-                    ),
-                    vol.Optional(CONF_GO_BACK, default=False): bool,
-                }
-            ),
-        )
-
-    async def async_step_controller(self, user_input=None):
-        if user_input is not None:
-            if user_input.get(CONF_GO_BACK):
-                return await self.async_step_model()
-            self._data[CONF_CONTROLLER] = user_input[CONF_CONTROLLER]
-            return await self.async_step_name()
-
-        return self.async_show_form(
-            step_id="controller",
+            step_id="remote_type",
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_CONTROLLER): selector.SelectSelector(
                         selector.SelectSelectorConfig(
-                            options=CONTROLLERS,
-                            mode=selector.SelectSelectorMode.DROPDOWN,
+                            options=list(REMOTE_TARGET_CONTROLLERS),
+                            mode=selector.SelectSelectorMode.LIST,
                         )
-                    ),
-                    vol.Optional(CONF_GO_BACK, default=False): bool,
+                    )
+                }
+            ),
+            description_placeholders={"entity": self._pending_remote},
+        )
+
+    async def async_step_blaster_other(self, user_input=None):
+        return self.async_show_menu(
+            step_id="blaster_other",
+            menu_options=list(OTHER_METHODS),
+        )
+
+    async def _start_method(self, option: str):
+        self._data[CONF_CONTROLLER] = OTHER_METHODS[option]
+        self._data.pop(CONF_INFRARED_ENTITY, None)
+        self._blaster_area = None
+        return await self.async_step_method()
+
+    async def async_step_other_mqtt(self, user_input=None):
+        return await self._start_method("other_mqtt")
+
+    async def async_step_other_esphome(self, user_input=None):
+        return await self._start_method("other_esphome")
+
+    async def async_step_other_lookin(self, user_input=None):
+        return await self._start_method("other_lookin")
+
+    async def async_step_other_ufor11(self, user_input=None):
+        return await self._start_method("other_ufor11")
+
+    async def async_step_other_tuya(self, user_input=None):
+        return await self._start_method("other_tuya")
+
+    async def async_step_method(self, user_input=None):
+        controller = self._data[CONF_CONTROLLER]
+        label, example, hint = METHOD_HELP[controller]
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            value = (user_input.get(CONF_CONTROLLER_DATA) or "").strip()
+            if not value:
+                errors[CONF_CONTROLLER_DATA] = "method_required"
+            else:
+                self._set_target(controller, value)
+                return await self.async_step_brand()
+
+        current = self._data.get(CONF_CONTROLLER_DATA, "")
+        if current.startswith("remote.") or current.startswith("infrared."):
+            current = ""
+        return self.async_show_form(
+            step_id="method",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_CONTROLLER_DATA, default=current): selector.TextSelector(
+                        selector.TextSelectorConfig(multiline=False)
+                    )
+                }
+            ),
+            errors=errors,
+            description_placeholders={
+                "label": label,
+                "example": example,
+                "hint": hint,
+                "controller": "UFO-R11" if controller == "UFOR11" else controller,
+            },
+        )
+
+    # ── step 3: brand + model ────────────────────────────────────────────────
+
+    async def async_step_brand(self, user_input=None):
+        if user_input is not None:
+            if user_input["manufacturer"] != self._data.get("manufacturer"):
+                self._data.pop(CONF_DEVICE_CODE, None)
+            self._data["manufacturer"] = user_input["manufacturer"]
+            return await self.async_step_model()
+
+        catalog = await self._catalog()
+        counts: dict[str, int] = {}
+        for item in catalog:
+            counts[item["manufacturer"]] = counts.get(item["manufacturer"], 0) + 1
+        options = [
+            selector.SelectOptionDict(
+                value=name,
+                label=f"{name} ({n} codeset{'s' if n != 1 else ''})",
+            )
+            for name, n in sorted(counts.items(), key=lambda kv: kv[0].casefold())
+        ]
+        brand_key = (
+            vol.Required("manufacturer", default=self._data["manufacturer"])
+            if self._data.get("manufacturer") in counts
+            else vol.Required("manufacturer")
+        )
+        return self.async_show_form(
+            step_id="brand",
+            data_schema=vol.Schema(
+                {
+                    brand_key: selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=options,
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                            sort=False,
+                        )
+                    )
+                }
+            ),
+            description_placeholders={
+                "noun": PLATFORM_NOUNS[self._data[CONF_PLATFORM]],
+                "count": str(len(catalog)),
+            },
+        )
+
+    async def async_step_model(self, user_input=None):
+        if user_input is not None:
+            choice = user_input[CONF_DEVICE_CODE]
+            if choice == BACK_TO_BRAND:
+                return await self.async_step_brand()
+            self._data[CONF_DEVICE_CODE] = int(choice)
+            self._test_command = None
+            self._test_status = ""
+            self._tested_command = None
+            return await self.async_step_test()
+
+        controller = self._data[CONF_CONTROLLER]
+        codesets = await self._brand_codesets()
+        options = [
+            selector.SelectOptionDict(value=BACK_TO_BRAND, label="‹ Choose a different brand")
+        ]
+        for item in codesets:
+            models = ", ".join(item["models"][:3]) + ("…" if len(item["models"]) > 3 else "")
+            tag = "" if _is_native(item["supported_controller"], controller) else " · auto-converted"
+            star = " ★" if item.get("custom") else ""
+            options.append(
+                selector.SelectOptionDict(
+                    value=str(item["code"]),
+                    label=f"{models} — codeset {item['code']}{tag}{star}",
+                )
+            )
+
+        current = str(self._data.get(CONF_DEVICE_CODE, ""))
+        valid = {o["value"] for o in options}
+        default = current if current in valid else (options[1]["value"] if len(options) > 1 else BACK_TO_BRAND)
+        mode = (
+            selector.SelectSelectorMode.LIST
+            if len(options) <= 8
+            else selector.SelectSelectorMode.DROPDOWN
+        )
+        return self.async_show_form(
+            step_id="model",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_DEVICE_CODE, default=default): selector.SelectSelector(
+                        selector.SelectSelectorConfig(options=options, mode=mode, sort=False)
+                    )
+                }
+            ),
+            description_placeholders={
+                "brand": self._data["manufacturer"],
+                "count": str(len(codesets)),
+            },
+        )
+
+    # ── step 4: test ─────────────────────────────────────────────────────────
+
+    async def async_step_test(self, user_input=None):
+        return self.async_show_menu(
+            step_id="test",
+            menu_options=["send_test", "change_command", "skip_test"],
+            description_placeholders=await self._test_placeholders(),
+        )
+
+    async def async_step_send_test(self, user_input=None):
+        command_key = await self._current_test_command()
+        try:
+            if not command_key:
+                raise ValueError("this codeset has no commands to test")
+            device_data = await self._device_data()
+            command = get_command_value_at_path(
+                device_data.get("commands", {}), tuple(command_key.split(" / "))
+            )
+            if command is None:
+                raise ValueError("the test command is missing from this codeset")
+            controller = get_controller(
+                self.hass,
+                self._data[CONF_CONTROLLER],
+                device_data["commandsEncoding"],
+                self._data[CONF_CONTROLLER_DATA],
+                DEFAULT_DELAY,
+            )
+            await controller.send(command)
+        except Exception as err:  # noqa: BLE001
+            self._test_status = f"\n\n**Couldn't send the test:** {err}"
+            return await self.async_step_test()
+
+        self._test_command = command_key
+        self._test_status = ""
+        options = ["test_worked"]
+        if await self._next_code() is not None:
+            options.append("test_next")
+        options += ["test_retry", "test_pick_model"]
+        placeholders = await self._test_placeholders()
+        placeholders["outcome"] = (
+            f"Many {placeholders['brand']} models share codes, so if nothing "
+            "happened, step through the next codeset — each try takes a second."
+            if "test_next" in options
+            else f"This is the last {placeholders['brand']} codeset. If nothing "
+            "happened, try another command, check the blaster can see the device, "
+            "or choose another model."
+        )
+        return self.async_show_menu(
+            step_id="test_result",
+            menu_options=options,
+            description_placeholders=placeholders,
+        )
+
+    async def async_step_test_worked(self, user_input=None):
+        self._tested_command = self._test_command
+        return await self.async_step_finish()
+
+    async def async_step_test_next(self, user_input=None):
+        next_code = await self._next_code()
+        if next_code is None:
+            return await self.async_step_test()
+        self._data[CONF_DEVICE_CODE] = next_code
+        self._test_command = None
+        return await self.async_step_send_test()
+
+    async def async_step_test_retry(self, user_input=None):
+        return await self.async_step_test()
+
+    async def async_step_test_pick_model(self, user_input=None):
+        return await self.async_step_model()
+
+    async def async_step_skip_test(self, user_input=None):
+        self._tested_command = None
+        return await self.async_step_finish()
+
+    async def async_step_change_command(self, user_input=None):
+        if user_input is not None:
+            self._test_command = user_input[CONF_TEST_COMMAND]
+            self._test_status = ""
+            return await self.async_step_test()
+
+        keys = await self._test_command_keys()
+        return self.async_show_form(
+            step_id="change_command",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_TEST_COMMAND, default=await self._current_test_command()
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=[
+                                selector.SelectOptionDict(value=k, label=_pretty_command(k))
+                                for k in keys
+                            ],
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                            sort=False,
+                        )
+                    )
                 }
             ),
         )
 
-    async def async_step_name(self, user_input=None):
-        controller = self._data[CONF_CONTROLLER]
+    # ── step 5: finish ───────────────────────────────────────────────────────
+
+    async def async_step_finish(self, user_input=None):
+        platform = self._data[CONF_PLATFORM]
 
         if user_input is not None:
-            data = {**self._data, **user_input}
-            self._pending_name_input = {
-                key: value
-                for key, value in user_input.items()
-                if key != CONF_TEST_DEVICE
-            }
-
-            if user_input.get(CONF_GO_BACK):
-                return await self.async_step_controller()
-
+            advanced = user_input.pop(CONF_ADVANCED, {}) or {}
+            data = {**self._data, **user_input, **advanced}
+            data[CONF_NAME] = data[CONF_NAME].strip() or infer_title(data)
             data[CONF_DEVICE_CODE] = int(data[CONF_DEVICE_CODE])
             data[CONF_DELAY] = float(data.get(CONF_DELAY, DEFAULT_DELAY))
-
-            data["controller"] = controller
-
-            if _controller_target_conflict(data):
-                return await self._async_show_name_form(
-                    user_input,
-                    errors={"base": "controller_target_conflict"},
-                )
-
-            _normalize_controller_target(data)
-
-            if not data.get(CONF_CONTROLLER_DATA):
-                error_key = _controller_target_error_key(controller)
-                return await self._async_show_name_form(
-                    user_input,
-                    errors={error_key: "required"},
-                )
-
-            if user_input.get(CONF_TEST_DEVICE):
-                try:
-                    tested_command = await self._async_test_selected_command(data)
-                except Exception as err:  # noqa: BLE001
-                    self._test_status = (
-                        "Test failed: "
-                        f"{err}"
-                    )
-                    return await self._async_show_name_form(
-                        user_input,
-                        errors={"base": "test_failed"},
-                    )
-                else:
-                    self._test_status = (
-                        "Test command sent: "
-                        f"{tested_command}. Confirm the device reacted, then save."
-                    )
-                    return await self._async_show_name_form(user_input)
-
             data["unique_id"] = uuid.uuid4().hex
-            data.pop(CONF_GO_BACK, None)
-            data.pop(CONF_TEST_DEVICE, None)
-            data.pop(CONF_TEST_COMMAND, None)
-
             await self.async_set_unique_id(data["unique_id"])
             self._abort_if_unique_id_configured()
+            return self.async_create_entry(title=data[CONF_NAME], data=data)
 
-            return self.async_create_entry(
-                title=data[CONF_NAME],
-                data=data,
+        noun = PLATFORM_NOUNS[platform]
+        default_name = (
+            f"{self._blaster_area} {noun}"
+            if self._blaster_area
+            else f"{self._data.get('manufacturer', '')} {noun}".strip()
+        )
+
+        schema: dict[Any, Any] = {vol.Required(CONF_NAME, default=default_name): str}
+        if platform == "climate":
+            schema[vol.Optional(CONF_TEMPERATURE_SENSOR)] = _temperature_sensor_selector()
+            schema[vol.Optional(CONF_HUMIDITY_SENSOR)] = _humidity_sensor_selector()
+
+        advanced: dict[Any, Any] = {
+            vol.Optional(CONF_DELAY, default=DEFAULT_DELAY): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=0,
+                    max=10,
+                    step=0.1,
+                    unit_of_measurement="s",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            ),
+            vol.Optional(CONF_POWER_SENSOR): _entity_selector(),
+        }
+        if platform == "climate":
+            advanced[vol.Optional(CONF_POWER_SENSOR_RESTORE_STATE, default=False)] = bool
+            advanced[vol.Optional(CONF_PASSIVE_MODE, default=False)] = bool
+            advanced[
+                vol.Optional(CONF_TEMPERATURE_UNIT, default=TEMPERATURE_UNIT_AUTO)
+            ] = _temperature_unit_selector()
+        if platform == "media_player":
+            advanced[
+                vol.Optional(CONF_DEVICE_CLASS, default=DEFAULT_DEVICE_CLASS)
+            ] = selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=MEDIA_DEVICE_CLASSES,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                    custom_value=True,
+                )
             )
+            advanced[vol.Optional(CONF_SOURCE_NAMES, default="")] = selector.TextSelector(
+                selector.TextSelectorConfig(multiline=True)
+            )
+        schema[vol.Required(CONF_ADVANCED)] = section(
+            vol.Schema(advanced), {"collapsed": True}
+        )
 
-        return await self._async_show_name_form()
+        if self._tested_command:
+            verified = (
+                f"✅ Codeset {self._data[CONF_DEVICE_CODE]} works with your {noun} "
+                f"({_pretty_command(self._tested_command)} confirmed)."
+            )
+        else:
+            verified = (
+                "Test skipped. You can test commands later from the device's "
+                "Configure menu."
+            )
+        return self.async_show_form(
+            step_id="finish",
+            data_schema=vol.Schema(schema),
+            description_placeholders={"verified": verified},
+        )
 
     @staticmethod
     def async_get_options_flow(config_entry):
