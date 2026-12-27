@@ -51,6 +51,7 @@ It is designed for users who want a cleaner, more modern SmartIR experience with
 - 🧩 Supports Home Assistant's native **Infrared** emitter entities on HA 2026.4+
 - 🎛️ Optional **AC presets** (Eco, Quiet, Comfort, …) via an optional `presetModes` key in climate codesets
 - 🛑 Optional **Passive mode** for climate — never re-sends unchanged state, letting the AC unit's own thermostat manage temperature
+- 🔥 Optional **HVAC action sensor** for climate — reports real activity (`heating`, `idle`, …) from an external sensor
 - ⚡ Updated for newer Home Assistant patterns and compatibility
 
 ---
@@ -187,6 +188,50 @@ Recent work has focused on:
 - 🧹 General cleanup, reliability fixes, and modernization work
 
 Some controller and device combinations may still need real-world validation, but the integration is actively moving toward broader compatibility across different IR ecosystems.
+
+---
+
+## 🔥 HVAC Action Sensor (optional)
+
+IR is one-way, so a climate entity only knows what it was *told* to do. The optional **HVAC action sensor** adds what the unit is *really* doing, for example an inverter heat pump that stays in `heat` while its compressor has stopped at the target temperature.
+
+Pick a `sensor` (or an `input_select` for testing) under **Advanced** on the last setup page, or later in the options form. Its state is copied to the standard `hvac_action` attribute:
+
+`heating`, `cooling`, `idle`, `off`, `fan`, `drying`, `preheating`, `defrosting`
+
+- It never changes the HVAC mode and never sends an IR command.
+- It is reported as is, even if it disagrees with the mode. A unit that is `off` but still `heating` probably missed its IR command.
+- If the sensor is unavailable, unknown or reports anything else, `hvac_action` is left out rather than guessed.
+- It is separate from **Power sensor**, which switches the HVAC mode between on and off. Don't use a compressor sensor there, or the mode will go to `off` every time the compressor stops.
+
+Example that estimates compressor activity from a power meter. Replace the two entity ids and both thresholds (start above 250 W, stop below 150 W) with values measured on your own unit:
+
+```yaml
+template:
+  - sensor:
+      - name: "Living room heat pump action"
+        unique_id: living_room_heat_pump_action
+        availability: >
+          {{ has_value('sensor.heat_pump_power') and has_value('climate.living_room') }}
+        state: >
+          {% set power = states('sensor.heat_pump_power') | float(0) %}
+          {% set mode = states('climate.living_room') %}
+          {% set was_running = this.state in ['heating', 'cooling', 'drying'] %}
+          {% set running = power > (150 if was_running else 250) %}
+          {% set last = state_attr('climate.living_room', 'last_on_operation') %}
+          {% set direction = last if mode == 'off' else mode %}
+          {% if running %}
+            {{ {'heat': 'heating', 'cool': 'cooling', 'dry': 'drying', 'fan_only': 'fan'}.get(direction, 'unknown') }}
+          {% elif mode == 'off' %}
+            off
+          {% elif mode == 'fan_only' %}
+            fan
+          {% else %}
+            idle
+          {% endif %}
+```
+
+Power alone can't tell heating from cooling in `heat_cool`, nor a defrost cycle from heating, so the example leaves the action out in the first case and reports `heating` in the second.
 
 ---
 

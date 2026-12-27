@@ -105,6 +105,7 @@
               "delay": "Delay between commands",
               "power_sensor": "Power sensor",
               "power_sensor_restore_state": "Restore HVAC state from power sensor",
+              "hvac_action_sensor": "HVAC action sensor",
               "passive_mode": "Passive mode",
               "temperature_unit": "Codeset temperature unit",
               "device_class": "Media player class",
@@ -113,6 +114,7 @@
             "data_description": {
               "power_sensor": "An entity that shows whether the device is actually on, such as a smart plug.",
               "power_sensor_restore_state": "When the power sensor turns on, restore the last HVAC mode instead of defaulting to cool.",
+              "hvac_action_sensor": "Optional. Reports what the unit is really doing: heating, cooling, idle, off, fan, drying, preheating or defrosting. Only updates the hvac_action attribute; it never changes the HVAC mode or sends an IR command.",
               "passive_mode": "Only send IR when you change a setting. Unchanged states are never re-sent, so the AC's own thermostat keeps the temperature.",
               "temperature_unit": "The unit the codeset's own temperature keys are written in. It does not change how temperatures are displayed. Leave on Auto unless a codeset is mislabelled."
             }
@@ -141,6 +143,7 @@
           "delay": "Delay between commands",
           "temperature_sensor": "Temperature sensor",
           "humidity_sensor": "Humidity sensor",
+          "hvac_action_sensor": "HVAC action sensor",
           "override_command": "Command",
           "override_type": "Override mode",
           "override_repeat_count": "Repeat count",
@@ -157,6 +160,7 @@
           "temperature_unit": "Codeset temperature unit (advanced)"
         },
         "data_description": {
+          "hvac_action_sensor": "Optional. Reports what the unit is really doing: heating, cooling, idle, off, fan, drying, preheating or defrosting. Only updates the hvac_action attribute; it never changes the HVAC mode or sends an IR command.",
           "passive_mode": "Only transmit IR when you change a setting. Unchanged states are never re-sent, so the AC unit's own thermostat manages the temperature.",
           "temperature_unit": "Advanced. Declares the unit the codeset's own temperature keys are written in — it does NOT change how temperatures are displayed. For that, use Home Assistant's unit system or the entity's unit override. Leave on Auto unless a codeset is genuinely mislabelled; an override the codeset's range contradicts is ignored."
         }

@@ -4,6 +4,7 @@ import logging
 from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import (
     ClimateEntityFeature,
+    HVACAction,
     HVACMode,
     HVAC_MODES,
 )
@@ -24,6 +25,7 @@ from .const import (
     CONF_COMMAND_OVERRIDES,
     CONF_CONTROLLER,
     CONF_HUMIDITY_SENSOR,
+    CONF_HVAC_ACTION_SENSOR,
     CONF_PASSIVE_MODE,
     CONF_POWER_SENSOR,
     CONF_POWER_SENSOR_RESTORE_STATE,
@@ -183,6 +185,7 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
             CONF_POWER_SENSOR_RESTORE_STATE,
             False,
         )
+        self._hvac_action_sensor = config.get(CONF_HVAC_ACTION_SENSOR)
 
         self._supported_controller = config.get(
             CONF_CONTROLLER,
@@ -233,6 +236,8 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
         self._current_temperature = None
         self._current_humidity = None
+        self._hvac_action = None
+        self._hvac_action_warned = False
 
         self._support_flags = SUPPORT_FLAGS
         self._support_swing = False
@@ -282,10 +287,15 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
         self._update_current_temperature()
         self._update_current_humidity()
+        self._update_hvac_action()
 
         tracked_entities = [
             entity_id
-            for entity_id in (self._temperature_sensor, self._humidity_sensor)
+            for entity_id in (
+                self._temperature_sensor,
+                self._humidity_sensor,
+                self._hvac_action_sensor,
+            )
             if entity_id
         ]
         if tracked_entities:
@@ -407,6 +417,11 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         return self._hvac_mode
 
     @property
+    def hvac_action(self):
+        """What the unit is physically doing, or None when that isn't known."""
+        return self._hvac_action
+
+    @property
     def hvac_modes(self):
         return self._operation_modes
 
@@ -489,6 +504,9 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
         if entity_id == self._humidity_sensor:
             self._update_current_humidity()
 
+        if entity_id == self._hvac_action_sensor:
+            self._update_hvac_action()
+
         self.async_write_ha_state()
 
     def _update_current_temperature(self):
@@ -496,6 +514,38 @@ class SmartIRClimate(ClimateEntity, RestoreEntity):
 
     def _update_current_humidity(self):
         self._current_humidity = self._get_sensor_numeric_state(self._humidity_sensor)
+
+    def _update_hvac_action(self):
+        """Mirror the optional HVAC action sensor into hvac_action.
+
+        Feedback only: this never changes the HVAC mode and never transmits.
+        The sensor is reported as is, even when it disagrees with the mode, as
+        that disagreement is how a missed IR command shows up. Without a usable
+        reading the action is None (attribute omitted) rather than a guess.
+        """
+        self._hvac_action = None
+
+        if not self._hvac_action_sensor:
+            return
+
+        state = self.hass.states.get(self._hvac_action_sensor)
+        if state is None or state.state in SENSOR_STATES_INVALID:
+            return
+
+        try:
+            self._hvac_action = HVACAction(state.state.strip().lower())
+        except ValueError:
+            # Once is enough: a power sensor picked by mistake updates constantly.
+            if self._hvac_action_warned:
+                return
+            self._hvac_action_warned = True
+            _LOGGER.warning(
+                "%s: ignoring state '%s' of HVAC action sensor %s, expected one of: %s",
+                self._name,
+                state.state,
+                self._hvac_action_sensor,
+                ", ".join(HVACAction),
+            )
 
     def _get_temperature_sensor_value(self):
         if not self._temperature_sensor:

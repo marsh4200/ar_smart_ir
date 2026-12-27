@@ -25,6 +25,7 @@ from .const import (
     CONF_DEVICE_CODE,
     CONF_GO_BACK,
     CONF_HUMIDITY_SENSOR,
+    CONF_HVAC_ACTION_SENSOR,
     CONF_INFRARED_ENTITY,
     CONF_OVERRIDE_COMMAND,
     CONF_OVERRIDE_REMOVE,
@@ -40,11 +41,9 @@ from .const import (
     TEMPERATURE_UNIT_AUTO,
     TEMPERATURE_UNIT_OPTIONS,
     CONF_TEST_COMMAND,
-    CONF_TEST_DEVICE,
     DEFAULT_DEVICE_CLASS,
     DEFAULT_DELAY,
     DOMAIN,
-    PLATFORM_TITLES,
     PLATFORMS,
     CONF_LEARN_COMMAND,
     CONF_LEARN_BROADLINK_ENTITY,
@@ -56,8 +55,6 @@ from .helpers import (
     flatten_command_paths,
     get_command_value_at_path,
     infer_title,
-    get_manufacturers,
-    get_models_for_manufacturer,
     load_catalog,
     parse_command_overrides,
     remove_command_override_at_path,
@@ -137,6 +134,17 @@ def _humidity_sensor_selector():
     )
 
 
+def _hvac_action_sensor_selector():
+    # No device_class filter: a template sensor reporting text often has none.
+    # input_select is handy for trying the feature out by hand.
+    return selector.EntitySelector(
+        selector.EntitySelectorConfig(
+            domain=["sensor", "input_select"],
+            multiple=False,
+        )
+    )
+
+
 def _entity_selector():
     return selector.EntitySelector(
         selector.EntitySelectorConfig(multiple=False)
@@ -160,6 +168,15 @@ def _optional_entity_field(config_key: str, data: dict[str, Any]):
     if data.get(config_key):
         return vol.Optional(config_key, default=data.get(config_key))
     return vol.Optional(config_key)
+
+
+def _clearable_entity_field(config_key: str, data: dict[str, Any]):
+    # A schema default is filled back in when the user empties the field, so it
+    # could never be removed again. A suggested value only pre-fills the form.
+    return vol.Optional(
+        config_key,
+        description={"suggested_value": data.get(config_key)},
+    )
 
 
 def _optional_entity_key(config_key: str, value: Any):
@@ -896,6 +913,9 @@ class ARSmartIRConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         }
         if platform == "climate":
             advanced[vol.Optional(CONF_POWER_SENSOR_RESTORE_STATE, default=False)] = bool
+            advanced[
+                vol.Optional(CONF_HVAC_ACTION_SENSOR)
+            ] = _hvac_action_sensor_selector()
             advanced[vol.Optional(CONF_PASSIVE_MODE, default=False)] = bool
             advanced[
                 vol.Optional(CONF_TEMPERATURE_UNIT, default=TEMPERATURE_UNIT_AUTO)
@@ -994,6 +1014,11 @@ class ARSmartIROptionsFlow(config_entries.OptionsFlow):
             current_delay = float(current_override.get("repeat_delay_secs", 0.0) or 0.0)
 
         if user_input is not None:
+            if data.get(CONF_PLATFORM) == "climate":
+                # An emptied field is missing from user_input. Store that as None
+                # so it overrides a sensor chosen during the initial setup.
+                user_input = {CONF_HVAC_ACTION_SENSOR: None, **user_input}
+
             # Navigate to the learn step if requested.
             if user_input.get(CONF_LEARN_COMMAND):
                 # Persist the currently selected command path so the learn
@@ -1250,6 +1275,9 @@ class ARSmartIROptionsFlow(config_entries.OptionsFlow):
                     default=data.get(CONF_POWER_SENSOR_RESTORE_STATE, False),
                 )
             ] = bool
+            schema[
+                _clearable_entity_field(CONF_HVAC_ACTION_SENSOR, data)
+            ] = _hvac_action_sensor_selector()
             schema[
                 vol.Optional(
                     CONF_PASSIVE_MODE,
